@@ -2,7 +2,7 @@
 
 A scrolling (column-based) layout plugin for [Hyprland](https://hyprland.org/).
 
-Inspired by [hyprscroller](https://github.com/dawsers/hyprscroller) (MIT) — rebuilt from scratch because upstream wasn't being updated, with extra features added on top. The Hyprland API and initial implementation were developed with AI assistance.
+Based on hyprscrolling from [hyprland-plugins](https://github.com/hyprwm/hyprland-plugins) (BSD 3-Clause), ported to newer Hyprland APIs with extra features added. The feel is inspired by [hyprscroller](https://github.com/dawsers/hyprscroller). The Hyprland API research and implementation were done with AI assistance.
 
 > **Work in progress.** Core functionality is stable and daily-driven.
 
@@ -235,4 +235,5 @@ Three build systems are included — pick whichever fits your setup:
 
 ## License
 
-MIT
+- Additions and changes made in this repository: MIT ([`LICENSE`](./LICENSE))
+- Portions derived from hyprscrolling in [hyprland-plugins](https://github.com/hyprwm/hyprland-plugins): BSD 3-Clause, Copyright (c) 2023, Hypr Development ([`LICENSE.hyprland-plugins`](./LICENSE.hyprland-plugins))

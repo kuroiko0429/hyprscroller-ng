@@ -2,7 +2,7 @@
 
 [Hyprland](https://hyprland.org/) 向けのスクロール（カラムベース）レイアウトプラグイン。
 
-[hyprscroller](https://github.com/dawsers/hyprscroller)（MIT）に着想を得て、upstream の更新が止まっていたため一から作り直しました。Hyprland の API 調査と初期実装には AI を活用しています。追加機能もいくつか実装済みです。
+[hyprland-plugins](https://github.com/hyprwm/hyprland-plugins) の hyprscrolling（BSD 3-Clause）をもとに、新しい Hyprland の API へ対応させて機能を追加したプラグインです。操作感は [hyprscroller](https://github.com/dawsers/hyprscroller) に着想を得ています。Hyprland の API 調査と実装には AI を活用しています。
 
 > **開発中です。** コア機能は安定しており、日常使いしています。
 
@@ -237,4 +237,5 @@ bind = SUPER CTRL SHIFT, S, layoutmsg, movecoltoworkspace special
 
 ## ライセンス
 
-MIT
+- このリポジトリで追加・変更した部分: MIT（[`LICENSE`](./LICENSE)）
+- [hyprland-plugins](https://github.com/hyprwm/hyprland-plugins) の hyprscrolling に由来する部分: BSD 3-Clause, Copyright (c) 2023, Hypr Development（[`LICENSE.hyprland-plugins`](./LICENSE.hyprland-plugins)）

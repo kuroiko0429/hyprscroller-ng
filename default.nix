@@ -11,9 +11,9 @@ hyprlandPlugins.mkHyprlandPlugin {
   inherit (hyprland) nativeBuildInputs;
 
   meta = with lib; {
-    homepage = "https://github.com/hyprwm/hyprland-plugins/tree/main/hyprscrolling";
+    homepage = "https://github.com/kuroiko0429/hyprscroller-ng";
     description = "Hyprland scrolling layout plugin";
-    license = licenses.bsd3;
+    license = with licenses; [ mit bsd3 ];
     platforms = platforms.linux;
   };
 }
