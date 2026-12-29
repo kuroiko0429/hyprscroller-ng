@@ -1018,6 +1018,7 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
                 c->columnWidth = abs;
             }
 
+            m_scrollingData->centerOrFitCol(WDATA->column.lock());
             m_scrollingData->recalculate();
             return {};
         }
@@ -1115,6 +1116,8 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
         }
 
         m_scrollingData->fitColumns(cols);
+        // a focused column left out of the fit (collapsed) must not end up off screen
+        m_scrollingData->fitCol(CURRENT);
         m_scrollingData->recalculate();
     } else if (ARGS[0] == "focus") {
         auto WDATA = dataForFocusedWindow();
