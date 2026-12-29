@@ -77,6 +77,10 @@ struct SScrollingLayoutData {
     SP<SColumnData>              addFirst();
     int64_t                      idx(SP<SColumnData> c);
     void                         remove(SP<SColumnData> c);
+    double                       columnPx(SP<SColumnData> c);
+    double                       scrollWidth();
+    double                       offsetOf(SP<SColumnData> c);
+    double                       cameraLeft();
     double                       maxWidth();
     double                       pinnedWidthLeft();
     double                       pinnedWidthRight();
@@ -88,6 +92,8 @@ struct SScrollingLayoutData {
     void                         centerCol(SP<SColumnData> c);
     void                         fitCol(SP<SColumnData> c);
     void                         centerOrFitCol(SP<SColumnData> c);
+    void                         clampOffset();
+    void                         fitColumns(const std::vector<SP<SColumnData>>& cols);
 
     void                         recalculate(bool forceInstant = false);
 
@@ -145,6 +151,8 @@ class CScrollingLayout : public Layout::ITiledAlgorithm {
 
     void                     focusTargetUpdate(SP<Layout::ITarget> target);
     void                     pushFocusHistory(SP<Layout::ITarget> target);
+    void                     stepFocusHistory(int dir);
+    void                     onWindowFocus(PHLWINDOW pWindow);
     void                     moveTargetTo(SP<Layout::ITarget> t, Math::eDirection dir, bool silent);
     void                     moveColToWorkspace(SP<SColumnData> col, const std::string& wsStr);
     float                    autoWidthForTarget(SP<Layout::ITarget> target);

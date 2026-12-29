@@ -32,6 +32,19 @@ constexpr float MAX_COLUMN_WIDTH = 1.F;
 constexpr float MIN_ROW_HEIGHT   = 0.1F;
 constexpr float MAX_ROW_HEIGHT   = 1.F;
 
+// set by togglefit, dropped on config reload. The config value itself is not ours to write.
+static std::optional<int> g_fitOverride;
+
+// the column being carried to another workspace by movecoltoworkspace
+static std::vector<PHLWINDOW> g_carriedWindows;
+static WP<SColumnData>        g_carriedColumn;
+static float                  g_carriedWidth = 0.F;
+
+static int fitMethod() {
+    static const auto PFITMETHOD = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:focus_fit_method");
+    return g_fitOverride.value_or(*PFITMETHOD);
+}
+
 //
 void SColumnData::add(SP<Layout::ITarget> t) {
     for (auto& wd : windowDatas) {
@@ -209,82 +222,115 @@ SP<SColumnData> SScrollingLayoutData::prev(SP<SColumnData> c) {
     return nullptr;
 }
 
+double SScrollingLayoutData::columnPx(SP<SColumnData> c) {
+    static const auto PFSONONE     = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:fullscreen_on_one_column");
+    static const auto PCOLLAPSED_W = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:collapsed_width");
+
+    if (c->collapsed)
+        return *PCOLLAPSED_W;
+
+    const auto USABLE = layout->usableArea();
+    return *PFSONONE && columns.size() == 1 && c->pinned == PIN_NONE ? USABLE.w : USABLE.w * c->columnWidth;
+}
+
+// width left for scrolling once the pinned columns took theirs
+double SScrollingLayoutData::scrollWidth() {
+    return std::max(layout->usableArea().w - pinnedWidthLeft() - pinnedWidthRight(), 0.0);
+}
+
+// position of an unpinned column in the scrollable strip
+double SScrollingLayoutData::offsetOf(SP<SColumnData> c) {
+    double left = 0;
+    for (const auto& COL : columns) {
+        if (COL == c)
+            break;
+        if (COL->pinned == PIN_NONE)
+            left += columnPx(COL);
+    }
+    return left;
+}
+
+// what the view really starts at: a strip narrower than the viewport is centered
+double SScrollingLayoutData::cameraLeft() {
+    const double MAX   = maxWidth();
+    const double WIDTH = scrollWidth();
+    return MAX < WIDTH ? std::round((MAX - WIDTH) / 2.0) : leftOffset;
+}
+
 void SScrollingLayoutData::centerCol(SP<SColumnData> c) {
-    if (!c)
+    if (!c || c->pinned != PIN_NONE)
         return;
 
-    static const auto PFSONONE = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:fullscreen_on_one_column");
-
-    const auto        USABLE      = layout->usableArea();
-    double            currentLeft = 0;
-
-    for (const auto& COL : columns) {
-        const double ITEM_WIDTH = *PFSONONE && columns.size() == 1 ? USABLE.w : USABLE.w * COL->columnWidth;
-
-        if (COL != c)
-            currentLeft += ITEM_WIDTH;
-        else {
-            leftOffset = currentLeft - (USABLE.w - ITEM_WIDTH) / 2.F;
-            return;
-        }
-    }
+    leftOffset = offsetOf(c) - (scrollWidth() - columnPx(c)) / 2.0;
 }
 
 void SScrollingLayoutData::fitCol(SP<SColumnData> c) {
-    if (!c)
+    if (!c || c->pinned != PIN_NONE)
         return;
 
-    static const auto PFSONONE = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:fullscreen_on_one_column");
-
-    const auto        USABLE      = layout->usableArea();
-    double            currentLeft = 0;
-
-    for (const auto& COL : columns) {
-        const double ITEM_WIDTH = *PFSONONE && columns.size() == 1 ? USABLE.w : USABLE.w * COL->columnWidth;
-
-        if (COL != c)
-            currentLeft += ITEM_WIDTH;
-        else {
-            leftOffset = std::clamp((double)leftOffset, currentLeft - USABLE.w + ITEM_WIDTH, currentLeft);
-            return;
-        }
-    }
+    const double LEFT = offsetOf(c);
+    // a column wider than the viewport is aligned to its left edge
+    leftOffset = std::min(std::max((double)leftOffset, LEFT - scrollWidth() + columnPx(c)), LEFT);
 }
 
 void SScrollingLayoutData::centerOrFitCol(SP<SColumnData> c) {
-    if (!c)
-        return;
-
-    static const auto PFITMETHOD = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:focus_fit_method");
-
-    if (*PFITMETHOD == 1)
+    if (fitMethod() == 1)
         fitCol(c);
     else
         centerCol(c);
 }
 
-SP<SColumnData> SScrollingLayoutData::atCenter() {
-    static const auto PFSONONE = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:fullscreen_on_one_column");
+// keep the view inside the strip, e.g. after pinning changed the viewport
+void SScrollingLayoutData::clampOffset() {
+    leftOffset = std::clamp((double)leftOffset, 0.0, std::max(maxWidth() - scrollWidth(), 0.0));
+}
 
-    double            currentLeft = leftOffset;
-    const auto        USABLE      = layout->usableArea();
+// resize the given columns so that together they fill the viewport, and show them
+void SScrollingLayoutData::fitColumns(const std::vector<SP<SColumnData>>& cols) {
+    const auto USABLE = layout->usableArea();
+    if (cols.empty() || USABLE.w <= 0)
+        return;
 
-    for (const auto& COL : columns) {
-        const double ITEM_WIDTH = *PFSONONE && columns.size() == 1 ? USABLE.w : USABLE.w * COL->columnWidth;
-
-        currentLeft += ITEM_WIDTH;
-
-        if (currentLeft >= USABLE.w / 2.0 - 2)
-            return COL;
+    // collapsed columns next to or between them stay on screen as strips
+    double     available = scrollWidth();
+    int64_t    first     = idx(cols.front());
+    const auto LAST      = idx(cols.back());
+    while (first > 0 && columns[first - 1]->pinned == PIN_NONE && columns[first - 1]->collapsed)
+        first--;
+    for (int64_t i = first; i <= LAST; ++i) {
+        if (columns[i]->pinned == PIN_NONE && columns[i]->collapsed && std::ranges::find(cols, columns[i]) == cols.end())
+            available -= columnPx(columns[i]);
     }
 
-    return nullptr;
+    const float SHARE = std::clamp((float)(available / USABLE.w / cols.size()), MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
+    for (const auto& c : cols) {
+        c->collapsed   = false;
+        c->columnWidth = SHARE;
+    }
+
+    leftOffset = offsetOf(columns[first]);
+}
+
+SP<SColumnData> SScrollingLayoutData::atCenter() {
+    double       right = -cameraLeft();
+    const double WIDTH = scrollWidth();
+    SP<SColumnData> last;
+
+    for (const auto& COL : columns) {
+        if (COL->pinned != PIN_NONE)
+            continue;
+
+        right += columnPx(COL);
+        last = COL;
+
+        if (right >= WIDTH / 2.0 - 2)
+            break;
+    }
+
+    return last;
 }
 
 void SScrollingLayoutData::recalculate(bool forceInstant) {
-    static const auto PFSONONE = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:fullscreen_on_one_column");
-    static const auto PCOLLAPSED_W = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:collapsed_width");
-
     auto parent = layout->m_parent.lock();
     if (!parent || !parent->space()) {
         return;
@@ -295,6 +341,10 @@ void SScrollingLayoutData::recalculate(bool forceInstant) {
 
     // Zen mode: only show the zen column (or focused column)
     if (layout->m_zenMode) {
+        // follow the focused window, it may just have changed columns
+        if (const auto FOCUSED = layout->dataForFocusedWindow(); FOCUSED && FOCUSED->column.lock())
+            layout->m_zenColumn = FOCUSED->column.lock();
+
         SP<SColumnData> zenCol = layout->m_zenColumn;
         if (!zenCol || zenCol->windowDatas.empty()) {
             layout->m_zenMode = false;
@@ -333,25 +383,9 @@ void SScrollingLayoutData::recalculate(bool forceInstant) {
         }
     }
 
-    const double PINNED_L  = pinnedWidthLeft();
-    const double PINNED_R  = pinnedWidthRight();
-    const double SCROLL_W  = USABLE.w - PINNED_L - PINNED_R;
-    const double COLLAPSED_PX = *PCOLLAPSED_W;
-
-    // Count scrollable columns and their total width (accounting for collapsed)
-    double scrollableMaxWidth = 0;
-    for (const auto& COL : columns) {
-        if (COL->pinned != PIN_NONE)
-            continue;
-        if (COL->collapsed) {
-            scrollableMaxWidth += COLLAPSED_PX;
-        } else {
-            const double ITEM_WIDTH = *PFSONONE && columns.size() == 1 ? USABLE.w : USABLE.w * COL->columnWidth;
-            scrollableMaxWidth += ITEM_WIDTH;
-        }
-    }
-
-    const double cameraLeft = scrollableMaxWidth < SCROLL_W ? std::round((scrollableMaxWidth - SCROLL_W) / 2.0) : leftOffset;
+    const double PINNED_L = pinnedWidthLeft();
+    const double SCROLL_W = scrollWidth();
+    const double CAMERA   = cameraLeft();
 
     // Render pinned-left columns first
     double pinnedLeftX = 0;
@@ -359,7 +393,7 @@ void SScrollingLayoutData::recalculate(bool forceInstant) {
         if (COL->pinned != PIN_LEFT)
             continue;
 
-        const double ITEM_WIDTH = COL->collapsed ? COLLAPSED_PX : USABLE.w * COL->columnWidth;
+        const double ITEM_WIDTH = columnPx(COL);
         double       currentTop = 0.0;
 
         for (const auto& WDATA : COL->windowDatas) {
@@ -385,7 +419,7 @@ void SScrollingLayoutData::recalculate(bool forceInstant) {
         if (COL->pinned != PIN_RIGHT)
             continue;
 
-        const double ITEM_WIDTH = COL->collapsed ? COLLAPSED_PX : USABLE.w * COL->columnWidth;
+        const double ITEM_WIDTH = columnPx(COL);
         pinnedRightX -= ITEM_WIDTH;
         double currentTop = 0.0;
 
@@ -412,12 +446,11 @@ void SScrollingLayoutData::recalculate(bool forceInstant) {
             continue;
 
         double       currentTop = 0.0;
-        const double ITEM_WIDTH = COL->collapsed ? COLLAPSED_PX :
-                                  (*PFSONONE && columns.size() == 1 ? USABLE.w : USABLE.w * COL->columnWidth);
+        const double ITEM_WIDTH = columnPx(COL);
 
         for (const auto& WDATA : COL->windowDatas) {
             WDATA->layoutBox = CBox{currentLeft, currentTop, ITEM_WIDTH, WDATA->windowSize * USABLE.h}
-                                   .translate(WORKAREA.pos() + Vector2D{PINNED_L - cameraLeft, 0.0});
+                                   .translate(WORKAREA.pos() + Vector2D{PINNED_L - CAMERA, 0.0});
 
             currentTop += WDATA->windowSize * USABLE.h;
 
@@ -441,55 +474,40 @@ void SScrollingLayoutData::recalculate(bool forceInstant) {
 }
 
 double SScrollingLayoutData::maxWidth() {
-    static const auto PFSONONE = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:fullscreen_on_one_column");
-
-    double            currentLeft = 0;
-    const auto        USABLE      = layout->usableArea();
-
+    double width = 0;
     for (const auto& COL : columns) {
-        const double ITEM_WIDTH = *PFSONONE && columns.size() == 1 ? USABLE.w : USABLE.w * COL->columnWidth;
-        currentLeft += ITEM_WIDTH;
+        if (COL->pinned == PIN_NONE)
+            width += columnPx(COL);
     }
-
-    return currentLeft;
+    return width;
 }
 
 double SScrollingLayoutData::pinnedWidthLeft() {
-    const auto USABLE = layout->usableArea();
-    double     w      = 0;
+    double w = 0;
     for (const auto& COL : columns) {
         if (COL->pinned == PIN_LEFT)
-            w += USABLE.w * COL->columnWidth;
+            w += columnPx(COL);
     }
     return w;
 }
 
 double SScrollingLayoutData::pinnedWidthRight() {
-    const auto USABLE = layout->usableArea();
-    double     w      = 0;
+    double w = 0;
     for (const auto& COL : columns) {
         if (COL->pinned == PIN_RIGHT)
-            w += USABLE.w * COL->columnWidth;
+            w += columnPx(COL);
     }
     return w;
 }
 
 bool SScrollingLayoutData::visible(SP<SColumnData> c) {
-    const auto USABLE    = layout->usableArea();
-    float      totalLeft = 0;
-    for (const auto& col : columns) {
-        if (col == c) {
-            const float colLeft   = totalLeft;
-            const float colRight  = totalLeft + col->columnWidth * USABLE.w;
-            const float viewLeft  = leftOffset;
-            const float viewRight = leftOffset + USABLE.w;
-            return colLeft < viewRight && viewLeft < colRight;
-        }
+    if (!c || c->pinned != PIN_NONE)
+        return false;
 
-        totalLeft += col->columnWidth * USABLE.w;
-    }
-
-    return false;
+    const double LEFT   = offsetOf(c);
+    const double CAMERA = cameraLeft();
+    // half a pixel of slack so a neighbour that only touches the edge does not count
+    return LEFT < CAMERA + scrollWidth() - 0.5 && LEFT + columnPx(c) > CAMERA + 0.5;
 }
 
 // ======================
@@ -506,9 +524,13 @@ CScrollingLayout::~CScrollingLayout() {
     m_focusCallback.reset();
 }
 
+static float sanitizeWidth(float width, float fallback) {
+    return std::isfinite(width) ? std::clamp(width, MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH) : fallback;
+}
+
 float CScrollingLayout::defaultColumnWidth() {
     static const auto PCOLWIDTH = CConfigValue<Hyprlang::FLOAT>("plugin:hyprscrolling:column_width");
-    return *PCOLWIDTH;
+    return sanitizeWidth(*PCOLWIDTH, 0.5F);
 }
 
 CBox CScrollingLayout::usableArea() {
@@ -532,21 +554,27 @@ CBox CScrollingLayout::usableArea() {
 }
 
 void CScrollingLayout::parseConfig() {
-    static const auto PCONFWIDTHS  = CConfigValue<Hyprlang::STRING>("plugin:hyprscrolling:explicit_column_widths");
-    static const auto PAUTOWIDTHS  = CConfigValue<Hyprlang::STRING>("plugin:hyprscrolling:auto_width_rules");
+    static const auto PCONFWIDTHS  = CConfigValue<Config::STRING>("plugin:hyprscrolling:explicit_column_widths");
+    static const auto PAUTOWIDTHS  = CConfigValue<Config::STRING>("plugin:hyprscrolling:auto_width_rules");
 
     m_config.configuredWidths.clear();
-    CConstVarList widths(*PCONFWIDTHS, 0, ',');
+    const std::string WIDTHS = *PCONFWIDTHS;
+    CConstVarList     widths(WIDTHS, 0, ',');
     for (auto& w : widths) {
         try {
-            m_config.configuredWidths.emplace_back(std::stof(std::string{w}));
+            const float WIDTH = std::stof(std::string{w});
+            if (std::isfinite(WIDTH))
+                m_config.configuredWidths.emplace_back(std::clamp(WIDTH, MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH));
         } catch (...) { ; }
     }
     if (m_config.configuredWidths.empty())
         m_config.configuredWidths = {0.333, 0.5, 0.667, 1.0};
+    // +conf / -conf walk the list in order
+    std::ranges::sort(m_config.configuredWidths);
 
     m_config.autoWidthRules.clear();
-    CConstVarList rules(*PAUTOWIDTHS, 0, ',');
+    const std::string RULES = *PAUTOWIDTHS;
+    CConstVarList     rules(RULES, 0, ',');
     for (auto& r : rules) {
         std::string rule{r};
         auto        pos = rule.find(':');
@@ -557,7 +585,8 @@ void CScrollingLayout::parseConfig() {
         while (!cls.empty() && cls.back() == ' ') cls.pop_back();
         try {
             float val = std::stof(rule.substr(pos + 1));
-            m_config.autoWidthRules[cls] = val;
+            if (std::isfinite(val))
+                m_config.autoWidthRules[cls] = std::clamp(val, MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
         } catch (...) { ; }
     }
 }
@@ -584,54 +613,24 @@ void CScrollingLayout::newTarget(SP<Layout::ITarget> target) {
         return;
 
     if (!m_configCallback) {
-        m_configCallback = Event::bus()->m_events.config.reloaded.listen([this]() { parseConfig(); });
+        m_configCallback = Event::bus()->m_events.config.reloaded.listen([this]() {
+            g_fitOverride.reset();
+            parseConfig();
+        });
         parseConfig();
     }
 
-    if (!m_focusCallback) {
-        m_focusCallback = Event::bus()->m_events.window.active.listen([this](PHLWINDOW pWindow, Desktop::eFocusReason reason) {
-            if (!pWindow)
-                return;
+    if (!m_focusCallback)
+        m_focusCallback = Event::bus()->m_events.window.active.listen([this](PHLWINDOW pWindow, Desktop::eFocusReason reason) { onWindowFocus(pWindow); });
 
-            static const auto PFOLLOW_FOCUS = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:follow_focus");
-
-            if (!*PFOLLOW_FOCUS)
-                return;
-
-            // Find the target for this window
-            auto parent = m_parent.lock();
-            if (!parent || !parent->space())
-                return;
-
-            // Check this window belongs to our space
-            auto ws = parent->space()->workspace();
-            if (!ws || pWindow->m_workspace != ws)
-                return;
-
-            // Find the target
-            for (auto& wt : parent->space()->targets()) {
-                auto t = wt.lock();
-                if (!t || t->window() != pWindow)
-                    continue;
-
-                auto WDATA = dataFor(t);
-                if (!WDATA)
-                    break;
-
-                static const auto PFOLLOW_DEBOUNCE_MS = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:follow_debounce_ms");
-                if (m_debounceTimer.getMillis() < *PFOLLOW_DEBOUNCE_MS)
-                    return;
-
-                static const auto PFITMETHOD = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:focus_fit_method");
-                if (*PFITMETHOD == 1)
-                    m_scrollingData->fitCol(WDATA->column.lock());
-                else
-                    m_scrollingData->centerCol(WDATA->column.lock());
-                m_scrollingData->recalculate();
-                m_debounceTimer.reset();
-                break;
-            }
-        });
+    // a window arriving from movecoltoworkspace stays in one column
+    const bool CARRIED = target->window() && std::ranges::find(g_carriedWindows, target->window()) != g_carriedWindows.end();
+    if (CARRIED) {
+        if (auto col = g_carriedColumn.lock(); col && col->layout == this) {
+            col->add(target);
+            m_scrollingData->recalculate();
+            return;
+        }
     }
 
     // Try to find the focused target for determining placement
@@ -656,20 +655,67 @@ void CScrollingLayout::newTarget(SP<Layout::ITarget> target) {
     SP<SScrollingWindowData> droppingData   = droppingOn ? dataFor(droppingOn) : nullptr;
     SP<SColumnData>          droppingColumn = droppingData ? droppingData->column.lock() : nullptr;
 
-    if (!droppingColumn) {
-        auto col = m_scrollingData->add();
-        col->add(target);
+    const auto IDX = droppingColumn ? m_scrollingData->idx(droppingColumn) : -1;
+    auto       col = IDX == -1 ? m_scrollingData->add() : m_scrollingData->add(IDX);
+    col->add(target);
+
+    if (CARRIED) {
+        col->columnWidth = g_carriedWidth;
+        g_carriedColumn  = col;
+    } else
         col->columnWidth = autoWidthForTarget(target);
-        m_scrollingData->fitCol(col);
-    } else {
-        auto idx = m_scrollingData->idx(droppingColumn);
-        auto col = idx == -1 ? m_scrollingData->add() : m_scrollingData->add(idx);
-        col->add(target);
-        col->columnWidth = autoWidthForTarget(target);
-        m_scrollingData->fitCol(col);
+
+    if (m_zenMode)
+        m_zenColumn = col;
+
+    m_scrollingData->fitCol(col);
+    m_scrollingData->recalculate();
+}
+
+void CScrollingLayout::onWindowFocus(PHLWINDOW pWindow) {
+    if (!pWindow)
+        return;
+
+    auto parent = m_parent.lock();
+    if (!parent || !parent->space())
+        return;
+
+    // Check this window belongs to our space
+    auto ws = parent->space()->workspace();
+    if (!ws || pWindow->m_workspace != ws)
+        return;
+
+    SP<SScrollingWindowData> WDATA;
+    for (auto& wt : parent->space()->targets()) {
+        auto t = wt.lock();
+        if (t && t->window() == pWindow) {
+            WDATA = dataFor(t);
+            break;
+        }
     }
 
+    if (!WDATA || !WDATA->column.lock())
+        return;
+
+    const auto COL         = WDATA->column.lock();
+    COL->lastFocusedWindow = WDATA;
+    pushFocusHistory(WDATA->target.lock());
+
+    // zen shows whichever column has the focus
+    if (m_zenMode && m_zenColumn != COL) {
+        m_zenColumn = COL;
+        m_scrollingData->recalculate();
+    }
+
+    static const auto PFOLLOW_FOCUS       = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:follow_focus");
+    static const auto PFOLLOW_DEBOUNCE_MS = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:follow_debounce_ms");
+
+    if (!*PFOLLOW_FOCUS || m_debounceTimer.getMillis() < *PFOLLOW_DEBOUNCE_MS)
+        return;
+
+    m_scrollingData->centerOrFitCol(COL);
     m_scrollingData->recalculate();
+    m_debounceTimer.reset();
 }
 
 void CScrollingLayout::movedTarget(SP<Layout::ITarget> target, std::optional<Vector2D> focalPoint) {
@@ -686,25 +732,21 @@ void CScrollingLayout::removeTarget(SP<Layout::ITarget> target) {
     if (!COL)
         return;
 
-    if (!m_scrollingData->next(COL)) {
-        // move the view if this is the last column
-        const auto USABLE = usableArea();
-        m_scrollingData->leftOffset -= USABLE.w * COL->columnWidth;
+    if (!m_scrollingData->next(COL) && COL->pinned == PIN_NONE && COL->windowDatas.size() == 1) {
+        // move the view if the last column goes away
+        m_scrollingData->leftOffset -= m_scrollingData->columnPx(COL);
     }
 
     COL->remove(target);
 
     // Remove empty columns
-    if (COL->windowDatas.empty()) {
+    if (COL->windowDatas.empty())
         m_scrollingData->remove(COL);
-    }
-
-    m_scrollingData->recalculate();
 
     // Ensure we don't leave extra space
-    const auto USABLE = usableArea();
-    m_scrollingData->leftOffset = std::clamp((double)m_scrollingData->leftOffset, 0.0,
-        std::max(m_scrollingData->maxWidth() - USABLE.w, 0.0));
+    m_scrollingData->clampOffset();
+
+    m_scrollingData->recalculate();
 }
 
 void CScrollingLayout::recalculate(Layout::eRecalculateReason reason) {
@@ -747,7 +789,7 @@ void CScrollingLayout::resizeTarget(const Vector2D& delta, SP<Layout::ITarget> t
             break;
         }
 
-        default: break;
+        default: CURR_COLUMN->columnWidth = std::clamp(CURR_COLUMN->columnWidth + (float)DELTA_AS_PERC.x, MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH); break;
     }
 
     Vector2D modDelta = delta;
@@ -853,8 +895,6 @@ void CScrollingLayout::focusTargetUpdate(SP<Layout::ITarget> target) {
         if (auto col = WDATA->column.lock())
             col->lastFocusedWindow = WDATA;
     }
-
-    pushFocusHistory(target);
 }
 
 SP<SScrollingWindowData> CScrollingLayout::findBestNeighbor(SP<SScrollingWindowData> pCurrent, SP<SColumnData> pTargetCol) {
@@ -892,14 +932,6 @@ SP<SScrollingWindowData> CScrollingLayout::findBestNeighbor(SP<SScrollingWindowD
 Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
     const std::string message{sv};
 
-    static auto centerOrFit = [](const SP<SScrollingLayoutData> WS, const SP<SColumnData> COL) -> void {
-        static const auto PFITMETHOD = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:focus_fit_method");
-        if (*PFITMETHOD == 1)
-            WS->fitCol(COL);
-        else
-            WS->centerCol(COL);
-    };
-
     const auto ARGS = CVarList(message, 0, ' ');
     if (ARGS[0] == "move") {
         if (ARGS[1] == "+col" || ARGS[1] == "col") {
@@ -915,7 +947,7 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
                 return {};
             }
 
-            centerOrFit(m_scrollingData, COL);
+            m_scrollingData->centerOrFitCol(COL);
             m_scrollingData->recalculate();
 
             auto target = COL->windowDatas.front()->target.lock();
@@ -929,7 +961,7 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
 
             if (!WDATA) {
                 if (m_scrollingData->columns.size() > 0) {
-                    m_scrollingData->centerCol(m_scrollingData->columns.back());
+                    m_scrollingData->centerOrFitCol(m_scrollingData->columns.back());
                     m_scrollingData->recalculate();
                     auto target = m_scrollingData->columns.back()->windowDatas.back()->target.lock();
                     focusTargetUpdate(target);
@@ -944,7 +976,7 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
             if (!COL)
                 return {};
 
-            centerOrFit(m_scrollingData, COL);
+            m_scrollingData->centerOrFitCol(COL);
             m_scrollingData->recalculate();
 
             auto target = COL->windowDatas.back()->target.lock();
@@ -1051,141 +1083,39 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
         if (WDATA)
             moveTargetTo(WDATA->target.lock(), Math::fromChar(ARGS[1][0]), false);
     } else if (ARGS[0] == "fit") {
-        auto WDATA = dataForFocusedWindow();
+        auto       WDATA   = dataForFocusedWindow();
+        const auto CURRENT = WDATA ? WDATA->column.lock() : nullptr;
+
+        const auto FITTABLE = [](const SP<SColumnData>& c) { return c->pinned == PIN_NONE && !c->collapsed; };
+
+        std::vector<SP<SColumnData>> cols;
 
         if (ARGS[1] == "active") {
-            if (!WDATA || m_scrollingData->columns.size() == 0)
-                return {};
-
-            const auto USABLE = usableArea();
-
-            WDATA->column.lock()->columnWidth = 1.F;
-
-            auto target = WDATA->target.lock();
-            if (!target)
-                return {};
-
-            m_scrollingData->leftOffset = 0;
-            for (size_t i = 0; i < m_scrollingData->columns.size(); ++i) {
-                if (m_scrollingData->columns[i]->has(target))
-                    break;
-
-                m_scrollingData->leftOffset += USABLE.w * m_scrollingData->columns[i]->columnWidth;
-            }
-
-            m_scrollingData->recalculate();
+            if (CURRENT && CURRENT->pinned == PIN_NONE)
+                cols.emplace_back(CURRENT);
         } else if (ARGS[1] == "all") {
-            if (m_scrollingData->columns.size() == 0)
-                return {};
-
-            const size_t LEN = m_scrollingData->columns.size();
             for (const auto& c : m_scrollingData->columns) {
-                c->columnWidth = 1.F / (float)LEN;
+                if (FITTABLE(c))
+                    cols.emplace_back(c);
             }
-
-            m_scrollingData->recalculate();
-        } else if (ARGS[1] == "toend") {
-            if (m_scrollingData->columns.size() == 0)
+        } else if (ARGS[1] == "toend" || ARGS[1] == "tobeg") {
+            const auto AT = CURRENT ? m_scrollingData->idx(CURRENT) : -1;
+            if (AT == -1)
                 return {};
 
-            auto target = WDATA ? WDATA->target.lock() : nullptr;
-            if (!target)
-                return {};
-
-            bool   begun   = false;
-            size_t foundAt = 0;
-            for (size_t i = 0; i < m_scrollingData->columns.size(); ++i) {
-                if (!begun && !m_scrollingData->columns[i]->has(target))
-                    continue;
-
-                if (!begun) {
-                    begun   = true;
-                    foundAt = i;
-                }
-
-                m_scrollingData->columns[i]->columnWidth = 1.F / (float)(m_scrollingData->columns.size() - i);
+            for (int64_t i = 0; i < (int64_t)m_scrollingData->columns.size(); ++i) {
+                if ((ARGS[1] == "toend" ? i >= AT : i <= AT) && FITTABLE(m_scrollingData->columns[i]))
+                    cols.emplace_back(m_scrollingData->columns[i]);
             }
-
-            if (!begun)
-                return {};
-
-            const auto USABLE = usableArea();
-
-            m_scrollingData->leftOffset = 0;
-            for (size_t i = 0; i < foundAt; ++i) {
-                m_scrollingData->leftOffset += USABLE.w * m_scrollingData->columns[i]->columnWidth;
-            }
-
-            m_scrollingData->recalculate();
-        } else if (ARGS[1] == "tobeg") {
-            if (m_scrollingData->columns.size() == 0)
-                return {};
-
-            auto target = WDATA ? WDATA->target.lock() : nullptr;
-            if (!target)
-                return {};
-
-            bool   begun   = false;
-            size_t foundAt = 0;
-            for (int64_t i = (int64_t)m_scrollingData->columns.size() - 1; i >= 0; --i) {
-                if (!begun && !m_scrollingData->columns[i]->has(target))
-                    continue;
-
-                if (!begun) {
-                    begun   = true;
-                    foundAt = i;
-                }
-
-                m_scrollingData->columns[i]->columnWidth = 1.F / (float)(foundAt + 1);
-            }
-
-            if (!begun)
-                return {};
-
-            m_scrollingData->leftOffset = 0;
-
-            m_scrollingData->recalculate();
         } else if (ARGS[1] == "visible") {
-            if (m_scrollingData->columns.size() == 0)
-                return {};
-
-            bool                         begun   = false;
-            size_t                       foundAt = 0;
-            std::vector<SP<SColumnData>> visible;
-            for (size_t i = 0; i < m_scrollingData->columns.size(); ++i) {
-                if (!begun && !m_scrollingData->visible(m_scrollingData->columns[i]))
-                    continue;
-
-                if (!begun) {
-                    begun   = true;
-                    foundAt = i;
-                }
-
-                if (!m_scrollingData->visible(m_scrollingData->columns[i]))
-                    break;
-
-                visible.emplace_back(m_scrollingData->columns[i]);
+            for (const auto& c : m_scrollingData->columns) {
+                if (FITTABLE(c) && m_scrollingData->visible(c))
+                    cols.emplace_back(c);
             }
-
-            if (!begun)
-                return {};
-
-            m_scrollingData->leftOffset = 0;
-
-            if (foundAt != 0) {
-                const auto USABLE = usableArea();
-
-                for (size_t i = 0; i < foundAt; ++i) {
-                    m_scrollingData->leftOffset += USABLE.w * m_scrollingData->columns[i]->columnWidth;
-                }
-            }
-
-            for (const auto& v : visible) {
-                v->columnWidth = 1.F / (float)visible.size();
-            }
-
-            m_scrollingData->recalculate();
         }
+
+        m_scrollingData->fitColumns(cols);
+        m_scrollingData->recalculate();
     } else if (ARGS[0] == "focus") {
         auto WDATA = dataForFocusedWindow();
 
@@ -1234,7 +1164,7 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
                 auto PREV = m_scrollingData->prev(COL);
                 if (!PREV) {
                     if (*PNOFALLBACK) {
-                        centerOrFit(m_scrollingData, COL);
+                        m_scrollingData->centerOrFitCol(COL);
                         m_scrollingData->recalculate();
                         auto w = WDATA->target.lock() ? WDATA->target.lock()->window() : nullptr;
                         if (w)
@@ -1247,7 +1177,7 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
                 auto pTargetWindowData = findBestNeighbor(WDATA, PREV);
                 if (pTargetWindowData) {
                     focusTargetUpdate(pTargetWindowData->target.lock());
-                    centerOrFit(m_scrollingData, PREV);
+                    m_scrollingData->centerOrFitCol(PREV);
                     m_scrollingData->recalculate();
                     auto w = pTargetWindowData->target.lock() ? pTargetWindowData->target.lock()->window() : nullptr;
                     if (w)
@@ -1261,7 +1191,7 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
                 auto NEXT = m_scrollingData->next(COL);
                 if (!NEXT) {
                     if (*PNOFALLBACK) {
-                        centerOrFit(m_scrollingData, COL);
+                        m_scrollingData->centerOrFitCol(COL);
                         m_scrollingData->recalculate();
                         auto w = WDATA->target.lock() ? WDATA->target.lock()->window() : nullptr;
                         if (w)
@@ -1274,7 +1204,7 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
                 auto pTargetWindowData = findBestNeighbor(WDATA, NEXT);
                 if (pTargetWindowData) {
                     focusTargetUpdate(pTargetWindowData->target.lock());
-                    centerOrFit(m_scrollingData, NEXT);
+                    m_scrollingData->centerOrFitCol(NEXT);
                     m_scrollingData->recalculate();
                     auto w = pTargetWindowData->target.lock() ? pTargetWindowData->target.lock()->window() : nullptr;
                     if (w)
@@ -1291,17 +1221,17 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
             return {};
 
         auto COL = WDATA->column.lock();
+        // already on its own
+        if (!COL || COL->windowDatas.size() < 2)
+            return {};
+
         auto idx = m_scrollingData->idx(COL);
         auto col = idx == -1 ? m_scrollingData->add() : m_scrollingData->add(idx);
 
         COL->remove(WDATA->target.lock());
-
-        // Remove empty column
-        if (COL->windowDatas.empty())
-            m_scrollingData->remove(COL);
-
         col->add(WDATA);
 
+        m_scrollingData->centerOrFitCol(col);
         m_scrollingData->recalculate();
     } else if (ARGS[0] == "swapcol") {
         if (ARGS.size() < 2)
@@ -1335,56 +1265,20 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
         m_scrollingData->centerOrFitCol(CURRENT_COL);
         m_scrollingData->recalculate();
     } else if (ARGS[0] == "togglefit") {
-        static const auto PFITMETHOD = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:focus_fit_method");
-        auto&             fitMethod  = *PFITMETHOD.ptr();
-        const int         toggled    = fitMethod ^ 1;
+        g_fitOverride = fitMethod() ^ 1;
 
-        fitMethod = toggled;
-
-        auto focusedData = dataForFocusedWindow();
-
-        static const auto PFSONONE = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:fullscreen_on_one_column");
-
-        if (m_scrollingData->columns.empty())
+        auto       focusedData = dataForFocusedWindow();
+        const auto COL         = focusedData && focusedData->column.lock() ? focusedData->column.lock() : m_scrollingData->atCenter();
+        if (!COL || COL->pinned != PIN_NONE)
             return {};
 
-        const auto USABLE = usableArea();
-
-        const auto focusedColumn = (focusedData && focusedData->column.lock()) ? focusedData->column.lock() : nullptr;
-        const auto fallbackColumn = m_scrollingData->atCenter();
-
-        if (toggled == 1) {
-            const auto columnToFit = focusedColumn ? focusedColumn : fallbackColumn;
-            if (!columnToFit)
-                return {};
-
-            double currentLeft = 0.0;
-            for (const auto& col : m_scrollingData->columns) {
-                const double itemWidth = *PFSONONE && m_scrollingData->columns.size() == 1 ? USABLE.w : USABLE.w * col->columnWidth;
-
-                if (col == columnToFit) {
-                    const double colRight  = currentLeft + itemWidth;
-                    const double scrollMax = std::max(m_scrollingData->maxWidth() - USABLE.w, 0.0);
-                    double       desiredOffset;
-
-                    if (col == m_scrollingData->columns.front())
-                        desiredOffset = 0.0;
-                    else
-                        desiredOffset = std::clamp(colRight - USABLE.w, 0.0, scrollMax);
-
-                    m_scrollingData->leftOffset = desiredOffset;
-                    break;
-                }
-
-                currentLeft += itemWidth;
-            }
-        } else {
-            const auto columnToCenter = focusedColumn ? focusedColumn : fallbackColumn;
-            if (!columnToCenter)
-                return {};
-
-            m_scrollingData->centerCol(columnToCenter);
-        }
+        if (fitMethod() == 1) {
+            // put the column against the right edge, without leaving empty space
+            const double SCROLL_W  = m_scrollingData->scrollWidth();
+            const double SCROLLMAX = std::max(m_scrollingData->maxWidth() - SCROLL_W, 0.0);
+            m_scrollingData->leftOffset = std::clamp(m_scrollingData->offsetOf(COL) + m_scrollingData->columnPx(COL) - SCROLL_W, 0.0, SCROLLMAX);
+        } else
+            m_scrollingData->centerCol(COL);
 
         m_scrollingData->recalculate();
     } else if (ARGS[0] == "pin") {
@@ -1399,13 +1293,19 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
         if (ARGS.size() < 2 || ARGS[1].empty())
             return {};
 
-        if (ARGS[1] == "left")
-            COL->pinned = PIN_LEFT;
-        else if (ARGS[1] == "right")
-            COL->pinned = PIN_RIGHT;
-        else
+        if (ARGS[1] != "left" && ARGS[1] != "right")
             return {};
 
+        COL->pinned = ARGS[1] == "left" ? PIN_LEFT : PIN_RIGHT;
+
+        // keep the column order matching what is on screen, so focus and movement follow it
+        m_scrollingData->remove(COL);
+        if (COL->pinned == PIN_LEFT)
+            m_scrollingData->columns.insert(m_scrollingData->columns.begin(), COL);
+        else
+            m_scrollingData->columns.emplace_back(COL);
+
+        m_scrollingData->clampOffset();
         m_scrollingData->recalculate();
     } else if (ARGS[0] == "unpin") {
         auto WDATA = dataForFocusedWindow();
@@ -1417,6 +1317,7 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
             return {};
 
         COL->pinned = PIN_NONE;
+        m_scrollingData->centerOrFitCol(COL);
         m_scrollingData->recalculate();
     } else if (ARGS[0] == "movecoltoworkspace") {
         if (ARGS.size() < 2 || ARGS[1].empty())
@@ -1498,56 +1399,9 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
             m_scrollingData->recalculate();
         }
     } else if (ARGS[0] == "focusback") {
-        static const auto PFOCUSHIST = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:focus_history");
-        if (!*PFOCUSHIST || m_focusHistory.empty())
-            return {};
-
-        if (m_focusHistoryIdx < 0)
-            m_focusHistoryIdx = (int64_t)m_focusHistory.size() - 1;
-
-        // Move backward in history
-        if (m_focusHistoryIdx > 0) {
-            m_focusHistoryIdx--;
-            m_focusHistoryNavigating = true;
-
-            auto target = m_focusHistory[m_focusHistoryIdx].lock();
-            if (target) {
-                auto WDATA = dataFor(target);
-                if (WDATA) {
-                    m_scrollingData->centerOrFitCol(WDATA->column.lock());
-                    m_scrollingData->recalculate();
-                    Desktop::focusState()->fullWindowFocus(target->window(), Desktop::FOCUS_REASON_OTHER);
-                    if (target->window())
-                        Pointer::mgr()->warpTo(target->window()->middle());
-                }
-            }
-
-            m_focusHistoryNavigating = false;
-        }
+        stepFocusHistory(-1);
     } else if (ARGS[0] == "focusfwd") {
-        static const auto PFOCUSHIST = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:focus_history");
-        if (!*PFOCUSHIST || m_focusHistory.empty() || m_focusHistoryIdx < 0)
-            return {};
-
-        // Move forward in history
-        if (m_focusHistoryIdx < (int64_t)m_focusHistory.size() - 1) {
-            m_focusHistoryIdx++;
-            m_focusHistoryNavigating = true;
-
-            auto target = m_focusHistory[m_focusHistoryIdx].lock();
-            if (target) {
-                auto WDATA = dataFor(target);
-                if (WDATA) {
-                    m_scrollingData->centerOrFitCol(WDATA->column.lock());
-                    m_scrollingData->recalculate();
-                    Desktop::focusState()->fullWindowFocus(target->window(), Desktop::FOCUS_REASON_OTHER);
-                    if (target->window())
-                        Pointer::mgr()->warpTo(target->window()->middle());
-                }
-            }
-
-            m_focusHistoryNavigating = false;
-        }
+        stepFocusHistory(1);
     }
     return {};
 }
@@ -1580,6 +1434,10 @@ void CScrollingLayout::moveTargetTo(SP<Layout::ITarget> t, Math::eDirection dir,
 
     auto COL = DATA->column.lock();
     if (!COL)
+        return;
+
+    // alone in the outermost column: nowhere to go, and rebuilding the column would drop its width
+    if (COL->windowDatas.size() == 1 && ((dir == Math::DIRECTION_LEFT && !m_scrollingData->prev(COL)) || (dir == Math::DIRECTION_RIGHT && !m_scrollingData->next(COL))))
         return;
 
     if (dir == Math::DIRECTION_LEFT) {
@@ -1625,6 +1483,9 @@ void CScrollingLayout::moveTargetTo(SP<Layout::ITarget> t, Math::eDirection dir,
         COL->down(DATA);
 
     m_scrollingData->recalculate();
+    if (silent)
+        return;
+
     focusTargetUpdate(t);
     auto w = t->window();
     if (w)
@@ -1684,14 +1545,61 @@ void CScrollingLayout::moveColToWorkspace(SP<SColumnData> col, const std::string
     }
 
     // Move each window to the target workspace
+    g_carriedWindows = windowsToMove;
+    g_carriedColumn.reset();
+    g_carriedWidth = col->columnWidth;
+
     for (const auto& w : windowsToMove) {
         Desktop::globalWindowController()->moveWindowToWorkspace(w, TARGETWS);
+    }
+
+    g_carriedWindows.clear();
+    g_carriedColumn.reset();
+}
+
+void CScrollingLayout::stepFocusHistory(int dir) {
+    static const auto PFOCUSHIST = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:focus_history");
+    if (!*PFOCUSHIST)
+        return;
+
+    int64_t next = m_focusHistoryIdx + dir;
+    while (next >= 0 && next < (int64_t)m_focusHistory.size()) {
+        const auto TARGET = m_focusHistory[next].lock();
+        const auto WDATA  = dataFor(TARGET);
+
+        if (!WDATA || !TARGET->window()) {
+            // closed or moved away since: forget it and look further
+            m_focusHistory.erase(m_focusHistory.begin() + next);
+            if (dir < 0) {
+                next--;
+                m_focusHistoryIdx--;
+            }
+            continue;
+        }
+
+        m_focusHistoryIdx = next;
+        if (TARGET->window() == Desktop::focusState()->window()) {
+            next += dir;
+            continue;
+        }
+
+        m_focusHistoryNavigating = true;
+        m_scrollingData->centerOrFitCol(WDATA->column.lock());
+        m_scrollingData->recalculate();
+        Desktop::focusState()->fullWindowFocus(TARGET->window(), Desktop::FOCUS_REASON_OTHER);
+        Pointer::mgr()->warpTo(TARGET->window()->middle());
+        m_focusHistoryNavigating = false;
+        return;
     }
 }
 
 void CScrollingLayout::pushFocusHistory(SP<Layout::ITarget> target) {
     static const auto PFOCUSHIST = CConfigValue<Hyprlang::INT>("plugin:hyprscrolling:focus_history");
     if (!*PFOCUSHIST || !target || m_focusHistoryNavigating)
+        return;
+
+    // refocusing the current entry must not drop the forward history
+    if (m_focusHistoryIdx >= 0 && m_focusHistoryIdx < (int64_t)m_focusHistory.size() && m_focusHistory[m_focusHistoryIdx].lock() == target)
         return;
 
     // If we're not at the end of history, truncate forward history
